@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Qwen3 series: math500 / Ternary-EAGLE3-margin, diff-threshold 0.1-0.8.
+#
+# Usage:
+#   EA_MODEL_PATH=/path/to/qwen3_trispec_eagle3_ckpt bash run_qwen3_math500_diff_sweep.sh
+#
+# Optional overrides:
+#   ASS_MODEL_PATH=/path/to/qwen3-1.7b
+#   BASE_MODEL_PATH=/path/to/qwen3-32b
+#   PYTHON_BIN=python
+#   OUTPUT_DIR=data/math500
+#   LOG_DIR=logs/qwen3_math500_eagle3_diff_sweep
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$REPO_DIR"
+
+PYTHON_BIN="${PYTHON_BIN:-python}"
+EA_MODEL_PATH="${EA_MODEL_PATH:-}"
+ASS_MODEL_PATH="${ASS_MODEL_PATH:-/remote-home/jianghaoyun/models/qwen3-1.7b}"
+BASE_MODEL_PATH="${BASE_MODEL_PATH:-/remote-home/jianghaoyun/models/qwen3-32b}"
+OUTPUT_DIR="${OUTPUT_DIR:-data/math500}"
+LOG_DIR="${LOG_DIR:-logs/qwen3_math500_eagle3_diff_sweep}"
+MODEL_PREFIX="${MODEL_PREFIX:-qwen3-trispec-eagle3}"
+MAX_NEW_TOKEN="${MAX_NEW_TOKEN:-8192}"
+
+THRESHOLDS=(0.1 0.2 0.3 0.4 0.6 0.7 0.8 0.9)
+GPUS=(0 1 2 3 4 5 6 7)
+
+if [[ -z "$EA_MODEL_PATH" ]]; then
+  echo "ERROR: EA_MODEL_PATH is required." >&2
+  echo "Example: EA_MODEL_PATH=/path/to/qwen3_trispec_eagle3_ckpt bash $0" >&2
+  exit 1
+fi
+
+mkdir -p "$OUTPUT_DIR" "$LOG_DIR"
+
+pids=()
+cleanup() {
+  if ((${#pids[@]} > 0)); then
+    echo "Stopping ${#pids[@]} running jobs..." >&2
+    kill "${pids[@]}" 2>/dev/null || true
+  fi
+}
+trap cleanup INT TERM
+
+for i in "${!THRESHOLDS[@]}"; do
+  threshold="${THRESHOLDS[$i]}"
+  gpu="${GPUS[$i]}"
+  threshold_tag="${threshold/./p}"
+  model_id="${MODEL_PREFIX}-diff-${threshold_tag}"
+  answer_file="${OUTPUT_DIR}/${model_id}-temperature-0.0.jsonl"
+  log_file="${LOG_DIR}/${model_id}.log"
+
+  echo "Launching Qwen3 math500 diff-threshold=${threshold} on GPU ${gpu}"
+  (
+    export CUDA_VISIBLE_DEVICES="$gpu"
+    export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+    "$PYTHON_BIN" -m evaluation.gen_ea_answer_qwen3_ternary_math \
+      --ea-model-path "$EA_MODEL_PATH" \
+      --ass-model-path "$ASS_MODEL_PATH" \
+      --base-model-path "$BASE_MODEL_PATH" \
+      --model-id "$model_id" \
+      --bench-name math500 \
+      --temperature 0 \
+      --diff-threshold "$threshold" \
+      --seed 42 \
+      --max-new-token "$MAX_NEW_TOKEN" \
+      --num-gpus-per-model 1 \
+      --num-gpus-total 1 \
+      --answer-file "$answer_file" \
+      --eagle3
+  ) >"$log_file" 2>&1 &
+  pids+=("$!")
+
+  echo "  pid=${pids[-1]} answer=${answer_file} log=${log_file}"
+done
+
+status=0
+for pid in "${pids[@]}"; do
+  if ! wait "$pid"; then
+    status=1
+  fi
+done
+
+trap - INT TERM
+
+if [[ "$status" -eq 0 ]]; then
+  echo "All Qwen3 math500 jobs finished successfully."
+else
+  echo "One or more Qwen3 math500 jobs failed. Check logs in ${LOG_DIR}." >&2
+fi
+
+exit "$status"
